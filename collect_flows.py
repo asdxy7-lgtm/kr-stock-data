@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-# collect_flows.py v1.1 - KRX 수급·공매도·외국인보유·밸류·공식시세 수집
+# collect_flows.py v1.2 - KRX 수급·공매도·외국인보유·밸류·공식시세 + K200 선물 수집
 # 실행 위치: GitHub Actions (KRX_ID, KRX_PW = GitHub Secrets)
 # v1.0: 투자자별 순매수(4구분) - 삼성전자 / SK하이닉스 / KOSPI 전체
 # v1.1: (종목만) 투자자 세부구분, 공매도 현황, 외국인 보유·소진율, PER/PBR, KRX 공식 OHLCV 추가
 #       추가 항목 실패는 extra_errors 에만 기록 (핵심 수급 성공이면 exit 0)
+# v1.2: K200 선물(KRDRVFUK2I) 일별 시세 누적(data/k200_fut.csv: 세션별 최다거래 종목, 미결제약정·정산가·현물가 포함)
+#       + 코스피200 지수(KRX 1028) 일봉. 실패는 res["K200"]["errors"] 에만 기록
 # 출력: data/flows_<code>.csv, data/<kind>_<code>.csv, data/flows_latest.json
 import json, os, sys, datetime as dt
 
 import pandas as pd
 from pykrx import stock
 
-VERSION = "1.1"
+VERSION = "1.2"
 TARGETS = {"005930": "삼성전자", "000660": "SK하이닉스", "KOSPI": "코스피 전체"}
 STOCKS = ("005930", "000660")
 LOOKBACK_CAL_DAYS = 100   # 달력일 (약 60거래일)
@@ -157,6 +159,109 @@ def extra_ohlcv(code, start, end, item):
     item["ohlcv_krx_last"] = df_records(df)[-1]
 
 
+# ---------- K200 선물 / 지수 (v1.2) ----------
+FUT_PROD = "KRDRVFUK2I"
+FUT_COLS = {"TDD_OPNPRC": "open", "TDD_HGPRC": "high", "TDD_LWPRC": "low", "TDD_CLSPRC": "close",
+            "SPOT_PRC": "spot", "SETL_PRC": "settle", "ACC_TRDVOL": "vol", "ACC_OPNINT_QTY": "oi"}
+FUT_KEYS = ["date", "session", "code", "name"] + list(FUT_COLS.values())
+FUT_CSV = "k200_fut.csv"
+
+
+def tofloat(v):
+    try:
+        s = str(v).replace(",", "").strip()
+        return None if s in ("", "-") else float(s)
+    except Exception:
+        return None
+
+
+def k200_fut_day(date):
+    """해당 일자 K200 선물 중 세션별(주간/야간) 거래량 최대 종목 1개씩"""
+    from pykrx.website.krx.future.core import 전종목시세
+    raw = 전종목시세().fetch(date, FUT_PROD)
+    if raw is None or raw.empty:
+        return []
+    best = {}
+    for _, r in raw.iterrows():
+        nm = str(r.get("ISU_NM", ""))
+        if " F " not in nm:   # 스프레드(SP)·기타 제외
+            continue
+        sess = "night" if "야간" in nm else "day"
+        row = {"date": date, "session": sess, "code": str(r.get("ISU_SRT_CD", "")), "name": nm}
+        for k, v in FUT_COLS.items():
+            row[v] = tofloat(r.get(k))
+        if not row["vol"]:
+            continue
+        if sess not in best or row["vol"] > best[sess]["vol"]:
+            best[sess] = row
+    return list(best.values())
+
+
+def k200_collect(trade_dates, start, end):
+    out = {"errors": {}}
+    path = f"{OUT}/{FUT_CSV}"
+    rows = []
+    if os.path.exists(path):
+        old = pd.read_csv(path, dtype={"date": str, "code": str})
+        rows = old.astype(object).where(pd.notna(old), None).to_dict("records")   # NaN -> None
+    have = {r["date"] for r in rows}
+    want = trade_dates[-60:]
+    refetch = set(want[-2:])                       # 최근 2일은 확정치로 재수집
+    todo = [d for d in want if d not in have or d in refetch]
+    fetched, fails = 0, []
+    for d in todo:
+        try:
+            new = k200_fut_day(d)
+            rows = [r for r in rows if r["date"] != d] + new
+            fetched += 1
+        except Exception as e:
+            fails.append(f"{d}: {type(e).__name__}: {e}"[:200])
+    if fails:
+        out["errors"]["fut_fetch"] = fails[:5]
+    rows = sorted([r for r in rows if r["date"] in set(want)], key=lambda r: (r["date"], r["session"]))
+    if rows:
+        pd.DataFrame(rows)[FUT_KEYS].to_csv(path, index=False, encoding="utf-8")
+    out["fut_fetched_days"] = fetched
+    day = [r for r in rows if r["session"] == "day"]
+    night = [r for r in rows if r["session"] == "night"]
+    if day:
+        last = day[-1]
+        out["fut_day_last"] = last
+        out["fut_day_prev"] = day[-2] if len(day) >= 2 else None
+        if last.get("close") and last.get("spot"):
+            out["basis"] = round(last["close"] - last["spot"], 2)
+        def oi_chg(n):   # 같은 종목코드일 때만 비교 (월물 교체 시 None)
+            if len(day) <= n:
+                return None
+            a, b = day[-1], day[-1 - n]
+            if a.get("oi") is None or b.get("oi") is None or a["code"] != b["code"]:
+                return None
+            return a["oi"] - b["oi"]
+        out["oi_chg_1d"], out["oi_chg_5d"] = oi_chg(1), oi_chg(5)
+        out["roll_in_20d"] = int(len({r["code"] for r in day[-20:]}) > 1)
+        cl = [r["close"] for r in day[-20:] if r.get("close")]
+        out["fut_hi20"] = max(r["high"] for r in day[-20:] if r.get("high"))
+        out["fut_lo20"] = min(r["low"] for r in day[-20:] if r.get("low"))
+        out["fut_hi5"] = max(r["high"] for r in day[-5:] if r.get("high"))
+        out["fut_lo5"] = min(r["low"] for r in day[-5:] if r.get("low"))
+        out["fut_sma20"] = round(sum(cl) / len(cl), 2) if len(cl) == 20 else None
+        out["fut_day_rows"] = len(day)
+        out["is_today"] = int(last["date"] == end)
+    out["fut_night_last"] = night[-1] if night else None
+    out["night_rows"] = len(night)
+    try:
+        df = stock.get_index_ohlcv_by_date(start, end, "1028")
+        if df is None or df.empty:
+            raise RuntimeError("빈 결과")
+        df.tail(60).to_csv(f"{OUT}/k200_index.csv", encoding="utf-8", index_label="date")
+        out["index_cols"] = [str(c) for c in df.columns]
+        out["index_last"] = df_records(df)[-1]
+    except Exception as e:
+        out["errors"]["index"] = f"{type(e).__name__}: {e}"[:300]
+    out["data_ok"] = int(bool(day) and day[-1]["date"] == want[-1])   # 과거일 실패는 errors 경고만
+    return out
+
+
 EXTRAS = [("detail", extra_detail), ("short", extra_short), ("foreign", extra_foreign),
           ("fund", extra_fund), ("ohlcv_krx", extra_ohlcv)]
 
@@ -199,6 +304,12 @@ def main():
             item["extras_ok"] = done
             item["extra_errors"] = errs
         res["items"][code] = item
+    if os.path.exists(f"{OUT}/flows_KOSPI.csv"):
+        tdates = pd.read_csv(f"{OUT}/flows_KOSPI.csv", dtype={"date": str})["date"].tolist()
+        try:
+            res["K200"] = k200_collect(tdates, start, end)
+        except Exception as e:
+            res["K200"] = {"errors": {"k200": f"{type(e).__name__}: {e}"[:300]}, "data_ok": 0}
     res["data_ok"] = int(ok)
     with open(f"{OUT}/flows_latest.json", "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=1)
