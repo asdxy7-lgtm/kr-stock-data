@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# collect_flows.py v1.3 - KRX 수급·공매도·외국인보유·밸류·공식시세 + K200 선물 수집
+# collect_flows.py v1.3.1 - KRX 수급·공매도·외국인보유·밸류·공식시세 + K200 선물 수집
 # 실행 위치: GitHub Actions (KRX_ID, KRX_PW = GitHub Secrets)
 # v1.0: 투자자별 순매수(4구분) - 삼성전자 / SK하이닉스 / KOSPI 전체
 # v1.1: (종목만) 투자자 세부구분, 공매도 현황, 외국인 보유·소진율, PER/PBR, KRX 공식 OHLCV 추가
@@ -9,6 +9,8 @@
 # v1.3: pykrx는 import 시점에 KRX 로그인 → 로그인 응답 비정상(JSONDecodeError)으로 import 자체가 실패한 사례(12/1 16:40)
 #       → import를 함수로 옮겨 최대 3회 재시도(60·120초 대기), 최종 실패 시 data/collect_status.json에 사유 기록
 #       (기존 flows_latest.json은 보존). 성공 시에도 status 기록
+# v1.3.1: 장중 실행 시 KRX가 당일 미확정(장중) 값을 반환함을 확인(12/2 11:03 수동 실행: KOSPI 수급·K200 선물 당일 행)
+#       → KST 16:00 이전 실행이면 조회 종료일을 전 영업일로 제한(16:00 = 선물 주간장 15:45 마감 후, 임의값)
 # 출력: data/flows_<code>.csv, data/<kind>_<code>.csv, data/flows_latest.json
 import json, os, sys, datetime as dt
 
@@ -17,7 +19,8 @@ import time, traceback
 
 stock = None   # load_pykrx()에서 채움
 
-VERSION = "1.3"
+VERSION = "1.3.1"
+CUTOFF_HOUR = 16   # 이 시각(KST) 이전 실행이면 당일 데이터 제외 (임의값)
 TARGETS = {"005930": "삼성전자", "000660": "SK하이닉스", "KOSPI": "코스피 전체"}
 STOCKS = ("005930", "000660")
 LOOKBACK_CAL_DAYS = 100   # 달력일 (약 60거래일)
@@ -307,9 +310,13 @@ def main():
         write_status(False, f"pykrx import/KRX 로그인 실패: {err}", tries)
         return 1
     now = dt.datetime.now(KST)
-    end = now.strftime("%Y%m%d")
+    end_dt = now if now.hour >= CUTOFF_HOUR else now - dt.timedelta(days=1)
+    while end_dt.weekday() >= 5:            # 주말 → 금요일 (공휴일은 KRX 응답에 행이 없어 자연 제외)
+        end_dt -= dt.timedelta(days=1)
+    end = end_dt.strftime("%Y%m%d")
     start = (now - dt.timedelta(days=LOOKBACK_CAL_DAYS)).strftime("%Y%m%d")
-    res = {"version": VERSION, "fetched_at_kst": now.isoformat(timespec="minutes"),
+    res = {"version": VERSION, "fetched_at_kst": now.isoformat(timespec="minutes"), "end_date": end,
+           "intraday_excluded": int(now.hour < CUTOFF_HOUR),
            "unit": "순매수·거래대금 KRW / 거래량·잔고수량 주", "items": {}}
     ok = True
     for code, name in TARGETS.items():
