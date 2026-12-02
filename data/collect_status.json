@@ -1,7 +1,7 @@
 {
- "version": "1.3",
- "run_kst": "2026-12-02T11:03+09:00",
- "ok": 1,
- "attempts": 1,
- "message": "정상"
+ "version": "1.3.1",
+ "run_kst": "2026-12-03T00:09+09:00",
+ "ok": 0,
+ "attempts": 3,
+ "message": "pykrx import/KRX 로그인 실패: ReadTimeout: HTTPSConnectionPool(host='data.krx.co.kr', port=443): Read timed out. (read timeout=15)"
 }
