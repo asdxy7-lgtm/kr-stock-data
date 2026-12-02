@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-# collect_flows.py v1.2 - KRX 수급·공매도·외국인보유·밸류·공식시세 + K200 선물 수집
+# collect_flows.py v1.3 - KRX 수급·공매도·외국인보유·밸류·공식시세 + K200 선물 수집
 # 실행 위치: GitHub Actions (KRX_ID, KRX_PW = GitHub Secrets)
 # v1.0: 투자자별 순매수(4구분) - 삼성전자 / SK하이닉스 / KOSPI 전체
 # v1.1: (종목만) 투자자 세부구분, 공매도 현황, 외국인 보유·소진율, PER/PBR, KRX 공식 OHLCV 추가
 #       추가 항목 실패는 extra_errors 에만 기록 (핵심 수급 성공이면 exit 0)
 # v1.2: K200 선물(KRDRVFUK2I) 일별 시세 누적(data/k200_fut.csv: 세션별 최다거래 종목, 미결제약정·정산가·현물가 포함)
 #       + 코스피200 지수(KRX 1028) 일봉. 실패는 res["K200"]["errors"] 에만 기록
+# v1.3: pykrx는 import 시점에 KRX 로그인 → 로그인 응답 비정상(JSONDecodeError)으로 import 자체가 실패한 사례(12/1 16:40)
+#       → import를 함수로 옮겨 최대 3회 재시도(60·120초 대기), 최종 실패 시 data/collect_status.json에 사유 기록
+#       (기존 flows_latest.json은 보존). 성공 시에도 status 기록
 # 출력: data/flows_<code>.csv, data/<kind>_<code>.csv, data/flows_latest.json
 import json, os, sys, datetime as dt
 
 import pandas as pd
-from pykrx import stock
+import time, traceback
 
-VERSION = "1.2"
+stock = None   # load_pykrx()에서 채움
+
+VERSION = "1.3"
 TARGETS = {"005930": "삼성전자", "000660": "SK하이닉스", "KOSPI": "코스피 전체"}
 STOCKS = ("005930", "000660")
 LOOKBACK_CAL_DAYS = 100   # 달력일 (약 60거래일)
@@ -266,10 +271,41 @@ EXTRAS = [("detail", extra_detail), ("short", extra_short), ("foreign", extra_fo
           ("fund", extra_fund), ("ohlcv_krx", extra_ohlcv)]
 
 
+def write_status(ok, msg, attempts):
+    os.makedirs(OUT, exist_ok=True)
+    st = {"version": VERSION, "run_kst": dt.datetime.now(KST).isoformat(timespec="minutes"),
+          "ok": int(ok), "attempts": attempts, "message": msg[:500]}
+    with open(f"{OUT}/collect_status.json", "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+
+
+def load_pykrx(max_try=3):
+    """pykrx import(=KRX 로그인) 재시도. 실패 시 부분 import된 모듈 제거 후 대기"""
+    global stock
+    last = ""
+    for i in range(1, max_try + 1):
+        try:
+            from pykrx import stock as _s
+            stock = _s
+            return i, ""
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            print(f"[load_pykrx] 시도 {i}/{max_try} 실패: {last}")
+            for m in [m for m in list(sys.modules) if m == "pykrx" or m.startswith("pykrx.")]:
+                del sys.modules[m]
+            if i < max_try:
+                time.sleep(60 * i)
+    return max_try, last
+
+
 def main():
     if not (os.environ.get("KRX_ID") and os.environ.get("KRX_PW")):
-        print("KRX_ID/KRX_PW 미설정"); return 2
+        print("KRX_ID/KRX_PW 미설정"); write_status(False, "KRX_ID/KRX_PW 미설정", 0); return 2
     os.makedirs(OUT, exist_ok=True)
+    tries, err = load_pykrx()
+    if stock is None:
+        write_status(False, f"pykrx import/KRX 로그인 실패: {err}", tries)
+        return 1
     now = dt.datetime.now(KST)
     end = now.strftime("%Y%m%d")
     start = (now - dt.timedelta(days=LOOKBACK_CAL_DAYS)).strftime("%Y%m%d")
@@ -313,9 +349,17 @@ def main():
     res["data_ok"] = int(ok)
     with open(f"{OUT}/flows_latest.json", "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=1)
+    write_status(ok, "정상" if ok else "핵심 수급 일부 실패(items.error 확인)", tries)
     print(json.dumps(res, ensure_ascii=False, indent=1))
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        write_status(False, f"예외: {type(e).__name__}: {e}", -1)
+        sys.exit(1)
